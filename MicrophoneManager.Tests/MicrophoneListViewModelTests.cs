@@ -77,7 +77,6 @@ public class MicrophoneListViewModelTests
         fakeService.DefaultConsoleId = "mic-1";
 
         var viewModel = new MicrophoneListViewModel(fakeService);
-        viewModel.SetMeteringEnabled(true);
         fakeService.RaiseInputLevelChanged("mic-1", 70, -5);
 
         Assert.Equal(70, viewModel.CurrentMicInputLevelPercent);
@@ -86,12 +85,12 @@ public class MicrophoneListViewModelTests
     }
 
     [Fact]
-    public void SetMeteringEnabledAcquiresAndReleasesDemandExactlyOncePerTransition()
+    public void SetMeteringEnabledAcquiresAndReleasesCaptureExactlyOncePerTransition()
     {
         var fakeService = new FakeAudioDeviceService();
         var viewModel = new MicrophoneListViewModel(fakeService);
 
-        // Constructor leaves metering off.
+        // Constructor leaves metering off; it must not have acquired capture.
         Assert.Equal(0, fakeService.MeteringAcquireCount);
         Assert.Equal(0, fakeService.MeteringReleaseCount);
 
@@ -112,46 +111,6 @@ public class MicrophoneListViewModelTests
         Assert.Equal(1, fakeService.MeteringReleaseCount);
 
         Assert.Equal(0, fakeService.MeteringRefCount);
-    }
-
-    [Fact]
-    public void TwoWindowsReleaseOnlyTheirOwnMeteringDemand()
-    {
-        var service = new FakeAudioDeviceService();
-        using var first = new MicrophoneListViewModel(service);
-        using var second = new MicrophoneListViewModel(service);
-
-        first.SetMeteringEnabled(true);
-        second.SetMeteringEnabled(true);
-        first.Dispose();
-
-        Assert.Equal(1, service.MeteringRefCount);
-        second.SetMeteringEnabled(false);
-        Assert.Equal(0, service.MeteringRefCount);
-    }
-
-    [Fact]
-    public void InputLevelEventsAreIgnoredWhenMeteringIsHidden()
-    {
-        var service = new FakeAudioDeviceService();
-        service.AddOrUpdateMicrophone(new FakeAudioDeviceService.FakeMicrophone("mic-1", "Desk Mic"));
-        service.DefaultConsoleId = "mic-1";
-        using var viewModel = new MicrophoneListViewModel(service);
-        viewModel.SetMeteringEnabled(true);
-        viewModel.SetMeteringEnabled(false);
-
-        service.RaiseInputLevelChanged("mic-1", 70, -5);
-
-        Assert.Equal(0, viewModel.CurrentMicInputLevelPercent);
-    }
-
-    [Fact]
-    public void MeteringFailureIsShown()
-    {
-        var service = new FakeAudioDeviceService();
-        using var viewModel = new MicrophoneListViewModel(service);
-        service.RaiseMeteringError("access denied");
-        Assert.Contains("access denied", viewModel.ErrorMessage);
     }
 
     [Fact]
@@ -434,29 +393,6 @@ public class MicrophoneListViewModelTests
     #endregion
 
     #region Dispose Pattern
-
-    [Fact]
-    public void Dispose_ReleasesActiveMeteringOnceAndIgnoresLaterChanges()
-    {
-        var fakeService = new FakeAudioDeviceService();
-        fakeService.AddOrUpdateMicrophone(new FakeAudioDeviceService.FakeMicrophone("mic-1", "Desk Mic"));
-        fakeService.DefaultConsoleId = "mic-1";
-        var viewModel = new MicrophoneListViewModel(fakeService);
-        viewModel.SetMeteringEnabled(true);
-
-        viewModel.Dispose();
-        viewModel.Dispose();
-        viewModel.SetMeteringEnabled(true);
-        fakeService.AddOrUpdateMicrophone(new FakeAudioDeviceService.FakeMicrophone("mic-2", "Headset"));
-        fakeService.RaiseDevicesChanged();
-        viewModel.ShowError("late error");
-
-        Assert.Equal(1, fakeService.MeteringAcquireCount);
-        Assert.Equal(1, fakeService.MeteringReleaseCount);
-        Assert.Equal(0, fakeService.MeteringRefCount);
-        Assert.Single(viewModel.Microphones);
-        Assert.Null(viewModel.ErrorMessage);
-    }
 
     [Fact]
     public void Dispose_DoesNotThrow()

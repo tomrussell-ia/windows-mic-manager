@@ -1,18 +1,15 @@
 ## ADDED Requirements
 
-### Requirement: Focused Docked Window Metering
+### Requirement: Minimized Docked Window Suspends Capture
 
-The system SHALL capture for meters only while the docked window is focused
-and the session is safe.
+The system SHALL stop microphone capture when the docked window is minimized and SHALL resume capture when the docked window is restored.
 
-#### Scenario: Minimize or deactivate
-- **WHEN** the docked window is minimized or loses focus
-- **THEN** its metering demand MUST stop
+#### Scenario: Minimize stops capture
+- **WHEN** the docked window is minimized
+- **THEN** microphone capture MUST stop for all devices
+- **AND** the Windows microphone-in-use indicator MUST clear
 
-#### Scenario: Restore without focus
-- **WHEN** a docked window is restored but is not focused
-- **THEN** it MUST NOT start capture
-
-#### Scenario: Focus restored
-- **WHEN** the docked window is focused and the session is safe
-- **THEN** its microphone meters MUST resume
+#### Scenario: Restore resumes capture
+- **WHEN** a minimized docked window is restored
+- **THEN** microphone capture MUST resume for all active devices
+- **AND** input level meters MUST repopulate

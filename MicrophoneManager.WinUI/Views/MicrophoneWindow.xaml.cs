@@ -17,12 +17,6 @@ public sealed partial class MicrophoneWindow : Window
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern bool IsIconic(IntPtr hwnd);
-
     private const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
 
     private readonly bool _isDocked;
@@ -68,6 +62,12 @@ public sealed partial class MicrophoneWindow : Window
             };
         }
 
+        // Start metering
+        try
+        {
+            Flyout.ViewModel.SetMeteringEnabled(true);
+        }
+        catch { }
     }
 
     private void ConfigureWindow()
@@ -122,16 +122,16 @@ public sealed partial class MicrophoneWindow : Window
     {
         if (args.WindowActivationState == WindowActivationState.Deactivated)
         {
-            SetMeteringEnabled(false);
             if (!_isDocked)
             {
                 // Flyout mode: close when focus is lost
+                try { Flyout.ViewModel.SetMeteringEnabled(false); } catch { }
                 try { Close(); } catch { }
             }
             return;
         }
 
-        SetMeteringEnabled(true);
+        try { Flyout.ViewModel.SetMeteringEnabled(true); } catch { }
 
         // Always resize based on content; only reposition for flyout mode
         ResizeAndPosition();
@@ -145,32 +145,7 @@ public sealed partial class MicrophoneWindow : Window
         if (isMinimized == _wasMinimized) return;
         _wasMinimized = isMinimized;
 
-        SetMeteringEnabled(!isMinimized && IsForeground());
-    }
-
-    private bool IsForeground()
-    {
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        return hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd && !IsIconic(hwnd);
-    }
-
-    private void SetMeteringEnabled(bool enabled)
-    {
-        try
-        {
-            if (enabled)
-            {
-                var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                Flyout.ViewModel.SetMeteringEnabled(true,
-                    () => hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd && !IsIconic(hwnd));
-            }
-            else Flyout.ViewModel.SetMeteringEnabled(false);
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"Unable to change microphone metering: {ex}");
-            Flyout.ViewModel.ShowError("Unable to update microphone meters.");
-        }
+        try { Flyout.ViewModel.SetMeteringEnabled(!isMinimized); } catch { }
     }
 
     private void MicrophoneWindow_Closed(object sender, WindowEventArgs args)

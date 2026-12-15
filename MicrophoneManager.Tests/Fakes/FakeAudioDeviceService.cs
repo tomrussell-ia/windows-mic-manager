@@ -20,8 +20,7 @@ public class FakeAudioDeviceService : IAudioDeviceService
     public event EventHandler<AudioDeviceService.DefaultMicrophoneVolumeChangedEventArgs>? DefaultMicrophoneVolumeChanged;
     public event EventHandler<AudioDeviceService.MicrophoneVolumeChangedEventArgs>? MicrophoneVolumeChanged;
     public event EventHandler<AudioDeviceService.MicrophoneInputLevelChangedEventArgs>? MicrophoneInputLevelChanged;
-    public event EventHandler<MeteringErrorEventArgs>? MeteringError;
-    public void RaiseMeteringError(string message) => MeteringError?.Invoke(this, new MeteringErrorEventArgs(message));
+    public event EventHandler<AudioDeviceService.MicrophoneFormatChangedEventArgs>? MicrophoneFormatChanged;
 
     public void AddOrUpdateMicrophone(FakeMicrophone microphone)
     {
@@ -170,11 +169,9 @@ public class FakeAudioDeviceService : IAudioDeviceService
 
     public void RaiseFormatChanged(string deviceId, string formatTag)
     {
-        if (_microphones.TryGetValue(deviceId, out var microphone))
-        {
-            microphone.FormatTag = formatTag;
-            DevicesChanged?.Invoke(this, EventArgs.Empty);
-        }
+        MicrophoneFormatChanged?.Invoke(
+            this,
+            new AudioDeviceService.MicrophoneFormatChangedEventArgs(deviceId, formatTag));
     }
 
     // Async methods - in tests, these just wrap synchronous versions
@@ -208,12 +205,12 @@ public class FakeAudioDeviceService : IAudioDeviceService
         return Task.FromResult(ToggleDefaultMicrophoneMute());
     }
 
-    public void AcquireMetering(Guid owner, Func<bool> isForeground)
+    public void AcquireMetering()
     {
         MeteringAcquireCount++;
     }
 
-    public void ReleaseMetering(Guid owner)
+    public void ReleaseMetering()
     {
         MeteringReleaseCount++;
     }

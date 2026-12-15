@@ -1,12 +1,16 @@
+using System.Runtime.InteropServices;
 using System.Threading;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
+using NAudio.Wave;
 using MicrophoneManager.WinUI.Models;
 
 namespace MicrophoneManager.WinUI.Services;
 
 public class AudioDeviceService : IDisposable, IAudioDeviceService
 {
+    private static readonly Guid SubtypePcm = new("00000001-0000-0010-8000-00AA00389B71");
+    private static readonly Guid SubtypeIeeeFloat = new("00000003-0000-0010-8000-00AA00389B71");
     private readonly MMDeviceEnumerator _enumerator;
     private readonly MMDeviceNotificationClient _notificationClient;
     private readonly object _volumeNotificationLock = new();
@@ -15,15 +19,29 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
 
     private readonly SynchronizationContext? _syncContext;
     private readonly PolicyConfigService _policyConfigService;
+    private Timer? _externalStatePollTimer;
+    private readonly Dictionary<string, (float VolumeScalar, bool IsMuted, string FormatTag)> _lastKnownStateById = new();
+    private readonly SemaphoreSlim _pollSemaphore = new(1, 1);
 
-    private readonly object _meterLock = new();
-    private readonly object _deviceWorkLock = new();
-    private readonly object _meterSafetyLock = new();
-    private MeteringSafetyMonitor? _meterSafetyMonitor;
-    private readonly Exception? _meterSafetyMonitorError;
-    private readonly ActiveMeterMonitor<WasapiMeterCapture> _meterMonitor;
+    private readonly object _capturesLock = new();
+    private readonly Dictionary<string, MicrophoneCaptureState> _capturesByDeviceId = new();
+    private readonly SemaphoreSlim _captureUpdateSemaphore = new(1, 1);
+    private int _meteringRefCount;
     private volatile bool _disposed;
 
+    private const double CaptureRestartBackoffSeconds = 5.0;
+
+    private sealed class MicrophoneCaptureState
+    {
+        public required WasapiCapture Capture { get; init; }
+        public required MMDevice Device { get; init; }
+        public required string DeviceId { get; init; }
+        public DateTime LastEventRaisedAtUtc { get; set; } = DateTime.MinValue;
+        public double AccumulatedPeak { get; set; } = 0.0;
+        public required string DeviceFormatSignature { get; init; }
+        public bool IsStopped { get; set; } = false;
+        public DateTime LastStopTimeUtc { get; set; } = DateTime.MinValue;
+    }
 
     // Debouncing for device change callbacks
     private Timer? _deviceChangeDebounceTimer;
@@ -41,28 +59,13 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
     public event EventHandler<DefaultMicrophoneVolumeChangedEventArgs>? DefaultMicrophoneVolumeChanged;
     public event EventHandler<MicrophoneVolumeChangedEventArgs>? MicrophoneVolumeChanged;
     public event EventHandler<MicrophoneInputLevelChangedEventArgs>? MicrophoneInputLevelChanged;
-    public event EventHandler<MeteringErrorEventArgs>? MeteringError;
+    public event EventHandler<MicrophoneFormatChangedEventArgs>? MicrophoneFormatChanged;
 
     public AudioDeviceService(PolicyConfigService policyConfigService)
     {
         _policyConfigService = policyConfigService ?? throw new ArgumentNullException(nameof(policyConfigService));
         _syncContext = SynchronizationContext.Current;
         _enumerator = new MMDeviceEnumerator();
-        _meterMonitor = new ActiveMeterMonitor<WasapiMeterCapture>(
-            CreateMeterDevices,
-            (_, capture) => ObsMeterMath.DbToPercent(ObsMeterMath.MulToDb(capture.TakePeak())),
-            (id, percent) =>
-            {
-                if (!_disposed)
-                    MicrophoneInputLevelChanged?.Invoke(this,
-                        new MicrophoneInputLevelChangedEventArgs(id, percent, ObsMeterMath.PercentToDb(percent)));
-            });
-        try { _meterSafetyMonitor = new MeteringSafetyMonitor(_meterMonitor.Acquire, _meterMonitor.Release, ReportMeteringError); }
-        catch (Exception ex)
-        {
-            _meterSafetyMonitorError = ex;
-            System.Diagnostics.Debug.WriteLine($"Unable to monitor microphone safety: {ex}");
-        }
         // Events are raised on the Windows audio worker thread (no sync-context marshalling).
         _notificationClient = _enumerator.CreateNotificationClient(useSynchronizationContext: false);
         _notificationClient.DeviceStateChanged += (_, _) => OnDeviceTopologyChanged();
@@ -79,85 +82,245 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
 
         // Track microphone volume/mute changes (e.g., changed by other apps) for ALL capture devices
         UpdateMicrophoneVolumeNotificationSubscriptions();
-        Volatile.Write(ref _currentDefaultCaptureDeviceId, GetDefaultDeviceId(Role.Console));
+        _currentDefaultCaptureDeviceId = GetDefaultDeviceId(Role.Console);
 
-        // Capture starts only when a focused metering window requests it.
+        // Fallback: poll for external volume/mute changes (Sound settings, other apps)
+        StartExternalStatePolling();
+
+        // Live input-level capture (WASAPI) is started on demand via AcquireMetering(),
+        // not here — holding the microphone open for the whole process lifetime defeats
+        // the point of a tray app and keeps the OS mic-in-use indicator lit.
     }
 
-    public void AcquireMetering(Guid owner, Func<bool> isForeground)
+    /// <summary>
+    /// Signals that a metering UI is visible. Starts microphone capture on the first
+    /// acquire; nested acquires just increment the reference count.
+    /// </summary>
+    public void AcquireMetering()
     {
-        lock (_meterSafetyLock)
+        bool shouldStart;
+        lock (_capturesLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_meterSafetyMonitor == null)
-                throw new InvalidOperationException("Microphone safety monitoring is unavailable.", _meterSafetyMonitorError);
-            _meterSafetyMonitor.Acquire(owner, isForeground);
+            if (_disposed) return;
+            shouldStart = _meteringRefCount == 0;
+            _meteringRefCount++;
+        }
+
+        if (shouldStart)
+        {
+            _ = UpdateAllMicrophoneMeterSubscriptionsAsync();
         }
     }
 
-    public void ReleaseMetering(Guid owner)
+    /// <summary>
+    /// Signals that a metering UI is no longer visible. Stops microphone capture once
+    /// the last outstanding acquire is released.
+    /// </summary>
+    public void ReleaseMetering()
     {
-        lock (_meterSafetyLock) _meterSafetyMonitor?.Release(owner);
+        bool shouldStop;
+        lock (_capturesLock)
+        {
+            if (_meteringRefCount == 0) return;
+            _meteringRefCount--;
+            shouldStop = _meteringRefCount == 0;
+        }
+
+        if (shouldStop)
+        {
+            // Fire-and-forget: do not block the caller (may be on UI thread).
+            // Re-check the ref count after acquiring the semaphore — a new AcquireMetering()
+            // could have arrived between our decrement and when we get the semaphore; if so,
+            // leave captures running.
+            _ = Task.Run(async () =>
+            {
+                await _captureUpdateSemaphore.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    lock (_capturesLock)
+                    {
+                        if (_meteringRefCount > 0) return;
+                    }
+                    StopAllCaptures();
+                }
+                finally
+                {
+                    _captureUpdateSemaphore.Release();
+                }
+            });
+        }
     }
 
-    private void ReportMeteringError(Exception error)
+    private void StopAllCaptures()
     {
-        System.Diagnostics.Debug.WriteLine($"Microphone metering failed: {error}");
-        if (!_disposed) MeteringError?.Invoke(this, new MeteringErrorEventArgs(error.Message));
+        List<MicrophoneCaptureState> capturesToDispose;
+        lock (_capturesLock)
+        {
+            capturesToDispose = new List<MicrophoneCaptureState>(_capturesByDeviceId.Values);
+            _capturesByDeviceId.Clear();
+        }
+
+        foreach (var state in capturesToDispose)
+        {
+            DisposeCapture(state);
+        }
     }
 
-    private Dictionary<string, WasapiMeterCapture> CreateMeterDevices()
+    private void StartExternalStatePolling()
     {
-        var result = new Dictionary<string, WasapiMeterCapture>();
-        using var devices = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+        // In unit tests, there's typically no UI SynchronizationContext and we don't want background timers.
+        if (_syncContext == null) return;
+
+        // Avoid starting twice
+        if (_externalStatePollTimer != null) return;
+
+        // 1 second poll interval for detecting external volume/mute/format changes.
+        // Run on background thread to prevent UI blocking
+        _externalStatePollTimer = new Timer(
+            _ => Task.Run(() => PollExternalStateChanges()),
+            null,
+            dueTime: 1000,
+            period: 1000);
+    }
+
+    private void PollExternalStateChanges()
+    {
+        if (_disposed) return;
+
+        // Drop this tick if a previous poll is still running to prevent concurrent dictionary mutation
+        if (!_pollSemaphore.Wait(0)) return;
+
+        List<MMDevice> devices;
         try
+        {
+            devices = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList();
+        }
+        catch
+        {
+            _pollSemaphore.Release();
+            return;
+        }
+
+        try
+        {
+            string? defaultId;
+            lock (_volumeNotificationLock)
+            {
+                defaultId = _currentDefaultCaptureDeviceId ?? GetDefaultDeviceId(Role.Console);
+                _currentDefaultCaptureDeviceId = defaultId;
+            }
+
+            var activeIds = new HashSet<string>(devices.Select(d => d.ID));
+
+            // Drop removed devices from state map
+            var removedIds = _lastKnownStateById.Keys.Where(id => !activeIds.Contains(id)).ToList();
+            foreach (var id in removedIds)
+            {
+                _lastKnownStateById.Remove(id);
+            }
+
+            foreach (var device in devices)
+            {
+                float volume;
+                bool muted;
+                string formatTag;
+                string deviceId = device.ID;
+
+                try
+                {
+                    var endpoint = device.AudioEndpointVolume;
+                    if (endpoint == null) continue;
+                    volume = endpoint.MasterVolumeLevelScalar;
+                    muted = endpoint.Mute;
+                    formatTag = GetDeviceFormatInfo(device).Tag;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                var hasVolumeChanged = false;
+                var hasFormatChanged = false;
+
+                if (_lastKnownStateById.TryGetValue(deviceId, out var prior))
+                {
+                    hasVolumeChanged = Math.Abs(prior.VolumeScalar - volume) >= 0.0005f || prior.IsMuted != muted;
+                    hasFormatChanged = prior.FormatTag != formatTag;
+                }
+                else
+                {
+                    // First time seeing this device
+                    hasVolumeChanged = true;
+                    hasFormatChanged = true;
+                }
+
+                _lastKnownStateById[deviceId] = (volume, muted, formatTag);
+
+                if (hasVolumeChanged)
+                {
+                    // Post events to UI thread
+                    if (_syncContext != null)
+                    {
+                        var volumeArgs = new MicrophoneVolumeChangedEventArgs(deviceId, volume, muted);
+                        _syncContext.Post(_ => MicrophoneVolumeChanged?.Invoke(this, volumeArgs), null);
+
+                        if (defaultId != null && deviceId == defaultId)
+                        {
+                            var defaultVolumeArgs = new DefaultMicrophoneVolumeChangedEventArgs(deviceId, volume, muted);
+                            _syncContext.Post(_ => DefaultMicrophoneVolumeChanged?.Invoke(this, defaultVolumeArgs), null);
+                        }
+                    }
+                    else
+                    {
+                        MicrophoneVolumeChanged?.Invoke(
+                            this,
+                            new MicrophoneVolumeChangedEventArgs(deviceId, volume, muted));
+
+                        if (defaultId != null && deviceId == defaultId)
+                        {
+                            DefaultMicrophoneVolumeChanged?.Invoke(
+                                this,
+                                new DefaultMicrophoneVolumeChangedEventArgs(deviceId, volume, muted));
+                        }
+                    }
+                }
+
+                if (hasFormatChanged)
+                {
+                    // Recreate captures when format changes
+                    _ = UpdateAllMicrophoneMeterSubscriptionsAsync();
+
+                    // Post events to UI thread
+                    if (_syncContext != null)
+                    {
+                        var formatArgs = new MicrophoneFormatChangedEventArgs(deviceId, formatTag);
+                        _syncContext.Post(_ => MicrophoneFormatChanged?.Invoke(this, formatArgs), null);
+                    }
+                    else
+                    {
+                        MicrophoneFormatChanged?.Invoke(
+                            this,
+                            new MicrophoneFormatChangedEventArgs(deviceId, formatTag));
+                    }
+                }
+            }
+
+            // Trigger capture restart if any devices have stopped captures past their backoff window
+            bool hasStoppedCaptures;
+            lock (_capturesLock)
+            {
+                hasStoppedCaptures = _capturesByDeviceId.Values.Any(s => s.IsStopped);
+            }
+            if (hasStoppedCaptures)
+                _ = UpdateAllMicrophoneMeterSubscriptionsAsync();
+        }
+        finally
         {
             foreach (var device in devices)
             {
-                string id;
-                try { id = device.ID; }
-                catch (Exception ex)
-                {
-                    device.Dispose();
-                    ReportMeteringError(ex);
-                    continue;
-                }
-                WasapiMeterCapture? capture = null;
-                try
-                {
-                    capture = new WasapiMeterCapture(device);
-                    var ownedCapture = capture;
-                    capture.Stopped += error => ThreadPool.QueueUserWorkItem(_ =>
-                    {
-                        try
-                        {
-                            if (_meterMonitor.Remove(id, ownedCapture))
-                                ReportMeteringError(error ?? new InvalidOperationException($"Capture stopped for {id}."));
-                        }
-                        catch (Exception ex) { ReportMeteringError(ex); }
-                    });
-                    capture.Start();
-                    result.Add(id, capture);
-                    capture = null;
-                }
-                catch (Exception ex)
-                {
-                    try { capture?.Dispose(); }
-                    catch (Exception cleanupError) { ReportMeteringError(cleanupError); }
-                    ReportMeteringError(new InvalidOperationException($"Microphone {id}: {ex.Message}", ex));
-                }
+                try { device.Dispose(); } catch { }
             }
-            return result;
-        }
-        catch (Exception ex)
-        {
-            var errors = new List<Exception> { ex };
-            foreach (var capture in result.Values)
-            {
-                try { capture.Dispose(); }
-                catch (Exception cleanupError) { errors.Add(cleanupError); }
-            }
-            throw new AggregateException("Unable to start microphone metering.", errors);
+            _pollSemaphore.Release();
         }
     }
 
@@ -216,28 +379,24 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
             var defaultId = GetDefaultDeviceId(Role.Console);
             var defaultCommId = GetDefaultDeviceId(Role.Communications);
 
-            using var endpoints = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-            foreach (var device in endpoints)
+            foreach (var device in _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
             {
-                using (device)
+                var formatInfo = GetDeviceFormatInfo(device);
+                var mic = new MicrophoneDevice
                 {
-                    var formatInfo = GetDeviceFormatInfo(device);
-                    var mic = new MicrophoneDevice
-                    {
-                        Id = device.ID,
-                        Name = device.FriendlyName,
-                        IsDefault = device.ID == defaultId,
-                        IsDefaultCommunication = device.ID == defaultCommId,
-                        IsMuted = GetDeviceMuteState(device),
-                        VolumeLevel = GetDeviceVolume(device),
-                        FormatTag = formatInfo.Tag,
-                        SampleRateHz = formatInfo.SampleRateHz,
-                        BitsPerSample = formatInfo.BitsPerSample,
-                        FidelityTier = ComputeFidelityTier(formatInfo.SampleRateHz, formatInfo.BitsPerSample),
-                        InputLevelPercent = GetDeviceInputLevel(device)
-                    };
-                    devices.Add(mic);
-                }
+                    Id = device.ID,
+                    Name = device.FriendlyName,
+                    IsDefault = device.ID == defaultId,
+                    IsDefaultCommunication = device.ID == defaultCommId,
+                    IsMuted = GetDeviceMuteState(device),
+                    VolumeLevel = GetDeviceVolume(device),
+                    FormatTag = formatInfo.Tag,
+                    SampleRateHz = formatInfo.SampleRateHz,
+                    BitsPerSample = formatInfo.BitsPerSample,
+                    FidelityTier = ComputeFidelityTier(formatInfo.SampleRateHz, formatInfo.BitsPerSample),
+                    InputLevelPercent = GetDeviceInputLevel(device)
+                };
+                devices.Add(mic);
             }
 
             // Update cache
@@ -474,8 +633,7 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
     {
         try
         {
-            using var client = device.CreateAudioClient();
-            var format = client.MixFormat;
+            var format = device.AudioClient?.MixFormat;
             if (format == null) return ("Unknown format", 0, 0);
 
             var sampleRateKhz = format.SampleRate / 1000.0;
@@ -533,7 +691,6 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
 
     internal void OnDevicesChanged()
     {
-        if (_disposed) return;
         // Invalidate cache when device list changes
         InvalidateMicrophoneCache();
 
@@ -550,7 +707,6 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
 
     internal void OnDeviceTopologyChanged()
     {
-        if (_disposed) return;
         // Invalidate cache when device topology changes
         InvalidateMicrophoneCache();
 
@@ -565,14 +721,11 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
             // Move expensive device enumeration to background thread
             await Task.Run(() =>
             {
-                lock (_deviceWorkLock)
-                {
-                    if (_disposed) return;
-                    UpdateMicrophoneVolumeNotificationSubscriptions();
-
-                    lock (_meterSafetyLock) _meterSafetyMonitor?.Refresh(_meterMonitor.Refresh);
-                }
+                UpdateMicrophoneVolumeNotificationSubscriptions();
             }).ConfigureAwait(false);
+
+            // Update meter subscriptions when devices added/removed
+            await UpdateAllMicrophoneMeterSubscriptionsAsync().ConfigureAwait(false);
 
             // Post event to UI thread
             if (_syncContext != null)
@@ -587,7 +740,6 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"OnDeviceTopologyChangedAsync failed: {ex}");
-            ReportMeteringError(ex);
         }
     }
 
@@ -602,13 +754,11 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
 
     internal void OnDefaultDeviceChanged()
     {
-        if (_disposed) return;
         // Debounce: When setting both Console + Communications roles, Windows fires
         // this callback twice in rapid succession. Debouncing reduces redundant
-        // expensive device enumeration.
+        // expensive operations (device enumeration, WasapiCapture recreation) by 50%.
         lock (_debounceTimerLock)
         {
-            if (_disposed) return;
             // Cancel any pending execution
             _deviceChangeDebounceTimer?.Dispose();
 
@@ -629,13 +779,13 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
             // Move expensive operations to background thread
             await Task.Run(() =>
             {
-                lock (_deviceWorkLock)
+                lock (_volumeNotificationLock)
                 {
-                    if (_disposed) return;
-                    Volatile.Write(ref _currentDefaultCaptureDeviceId, GetDefaultDeviceId(Role.Console));
-
-                    UpdateMicrophoneVolumeNotificationSubscriptions();
+                    _currentDefaultCaptureDeviceId = GetDefaultDeviceId(Role.Console);
                 }
+
+                // Ensure we are subscribed to the new default if the device list changed.
+                UpdateMicrophoneVolumeNotificationSubscriptions();
             }).ConfigureAwait(false);
 
             // Post event to UI thread
@@ -654,26 +804,319 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
         }
     }
 
-    private void UpdateMicrophoneVolumeNotificationSubscriptions()
+    private async Task UpdateAllMicrophoneMeterSubscriptionsAsync()
     {
-        var devices = new Dictionary<string, MMDevice>();
+        // Prevent concurrent capture reconciliation tasks from piling up
+        if (!_captureUpdateSemaphore.Wait(0)) return;
+
         try
         {
-            using var endpoints = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-            foreach (var endpoint in endpoints)
+            await Task.Run(() =>
             {
-                try { devices.Add(endpoint.ID, endpoint); }
-                catch { DisposeVolumeEndpoint(endpoint); throw; }
+                // No metering UI is visible — don't (re)create captures. StopAllCaptures()
+                // already tore down anything that was running when the last release fired.
+                lock (_capturesLock)
+                {
+                    if (_meteringRefCount == 0) return;
+                }
+
+                // Get all active capture devices
+                List<MMDevice> activeDevices;
+                try
+                {
+                    activeDevices = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList();
+                }
+                catch { return; }
+
+                var activeIds = new HashSet<string>(activeDevices.Select(d => d.ID));
+
+                // Collect captures to dispose (do not dispose while holding _capturesLock to
+                // avoid deadlock with OnCaptureRecordingStopped which also acquires _capturesLock)
+                var capturesToDispose = new List<MicrophoneCaptureState>();
+
+                lock (_capturesLock)
+                {
+                    var removedIds = _capturesByDeviceId.Keys.Where(id => !activeIds.Contains(id)).ToList();
+                    foreach (var deviceId in removedIds)
+                    {
+                        if (_capturesByDeviceId.TryGetValue(deviceId, out var state))
+                        {
+                            capturesToDispose.Add(state);
+                            _capturesByDeviceId.Remove(deviceId);
+                        }
+                    }
+                }
+
+                // Dispose removed captures outside the lock
+                foreach (var state in capturesToDispose)
+                    DisposeCapture(state);
+                capturesToDispose.Clear();
+
+                // Add/update captures for active devices
+                foreach (var device in activeDevices)
+                {
+                    var formatSig = GetDeviceFormatSignature(device);
+                    MicrophoneCaptureState? toDispose = null;
+                    bool shouldCreate = false;
+
+                    lock (_capturesLock)
+                    {
+                        if (_capturesByDeviceId.TryGetValue(device.ID, out var existingState))
+                        {
+                            bool isRunning = !existingState.IsStopped;
+                            if (existingState.DeviceFormatSignature == formatSig && isRunning)
+                            {
+                                // Capture is healthy — dispose the temporary device reference
+                                try { device.Dispose(); } catch { }
+                                continue;
+                            }
+
+                            // If stopped, enforce backoff before recreating
+                            if (existingState.IsStopped && existingState.LastStopTimeUtc != DateTime.MinValue)
+                            {
+                                var elapsed = (DateTime.UtcNow - existingState.LastStopTimeUtc).TotalSeconds;
+                                if (elapsed < CaptureRestartBackoffSeconds)
+                                {
+                                    try { device.Dispose(); } catch { }
+                                    continue;
+                                }
+                            }
+
+                            toDispose = existingState;
+                            _capturesByDeviceId.Remove(device.ID);
+                        }
+                        else
+                        {
+                            shouldCreate = true;
+                        }
+                    }
+
+                    // Dispose old capture outside the lock
+                    if (toDispose != null)
+                    {
+                        DisposeCapture(toDispose);
+                        shouldCreate = true;
+                    }
+
+                    if (!shouldCreate)
+                    {
+                        try { device.Dispose(); } catch { }
+                        continue;
+                    }
+
+                    // Create new capture — device ownership transfers to MicrophoneCaptureState
+                    WasapiCapture? newCapture = null;
+                    try
+                    {
+                        newCapture = new WasapiCapture(device, true, 5);
+                        newCapture.DataAvailable += OnCaptureDataAvailable;
+                        newCapture.RecordingStopped += OnCaptureRecordingStopped;
+                        newCapture.StartRecording();
+
+                        lock (_capturesLock)
+                        {
+                            _capturesByDeviceId[device.ID] = new MicrophoneCaptureState
+                            {
+                                Capture = newCapture,
+                                Device = device,
+                                DeviceId = device.ID,
+                                DeviceFormatSignature = formatSig
+                            };
+                        }
+                    }
+                    catch
+                    {
+                        // Creation failed — clean up both the capture and device
+                        if (newCapture != null)
+                        {
+                            try { newCapture.DataAvailable -= OnCaptureDataAvailable; } catch { }
+                            try { newCapture.RecordingStopped -= OnCaptureRecordingStopped; } catch { }
+                            try { newCapture.Dispose(); } catch { }
+                        }
+                        try { device.Dispose(); } catch { }
+                    }
+                }
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _captureUpdateSemaphore.Release();
+        }
+    }
+
+    private static string GetDeviceFormatSignature(MMDevice device)
+    {
+        try
+        {
+            var format = device.AudioClient?.MixFormat;
+            if (format == null) return "Unknown";
+            return $"{format.SampleRate}:{format.BitsPerSample}:{format.Channels}:{format.Encoding}";
+        }
+        catch { return "Unknown"; }
+    }
+
+    private void DisposeCapture(MicrophoneCaptureState state)
+    {
+        try { state.Capture.DataAvailable -= OnCaptureDataAvailable; } catch { }
+        try { state.Capture.RecordingStopped -= OnCaptureRecordingStopped; } catch { }
+        try { state.Capture.StopRecording(); } catch { }
+        try { state.Capture.Dispose(); } catch { }
+        try { state.Device.Dispose(); } catch { }
+    }
+
+    private void OnCaptureRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (sender is WasapiCapture capture)
+        {
+            lock (_capturesLock)
+            {
+                var state = _capturesByDeviceId.Values.FirstOrDefault(s => ReferenceEquals(s.Capture, capture));
+                if (state != null)
+                {
+                    state.IsStopped = true;
+                    state.LastStopTimeUtc = DateTime.UtcNow;
+                }
             }
         }
-        catch (Exception ex)
+        _ = UpdateAllMicrophoneMeterSubscriptionsAsync();
+    }
+
+    private void OnCaptureDataAvailable(object? sender, WaveInEventArgs e)
+    {
+        if (!(sender is WasapiCapture capture)) return;
+
+        MicrophoneCaptureState? state = null;
+        lock (_capturesLock)
         {
-            foreach (var endpoint in devices.Values) DisposeVolumeEndpoint(endpoint);
-            System.Diagnostics.Debug.WriteLine($"Unable to enumerate volume notification endpoints: {ex}");
+            state = _capturesByDeviceId.Values.FirstOrDefault(s => ReferenceEquals(s.Capture, capture));
+        }
+        if (state == null || state.IsStopped) return;
+
+        // Accumulate peak
+        var bufferPeak = CalculatePeakAmplitude(e.Buffer, e.BytesRecorded, capture.WaveFormat);
+        state.AccumulatedPeak = Math.Max(state.AccumulatedPeak, bufferPeak);
+
+        // Throttle to ~120Hz per device
+        var nowUtc = DateTime.UtcNow;
+        if ((nowUtc - state.LastEventRaisedAtUtc).TotalMilliseconds < 8)
+            return;
+
+        var peak = state.AccumulatedPeak;
+        state.AccumulatedPeak = 0.0;
+        state.LastEventRaisedAtUtc = nowUtc;
+
+        // Convert to dBFS and percent
+        var peakDb = ObsMeterMath.ClampMeterDb(ObsMeterMath.MulToDb(peak));
+        var percent = ObsMeterMath.DbToPercent(peakDb);
+
+        var args = new MicrophoneInputLevelChangedEventArgs(state.DeviceId, percent, peakDb);
+        if (_syncContext != null)
+            _syncContext.Post(_ => MicrophoneInputLevelChanged?.Invoke(this, args), null);
+        else
+            MicrophoneInputLevelChanged?.Invoke(this, args);
+    }
+
+    private static double CalculatePeakAmplitude(byte[] buffer, int bytesRecorded, WaveFormat waveFormat)
+    {
+        if (bytesRecorded <= 0) return 0.0;
+
+        var blockAlign = waveFormat.BlockAlign;
+        if (blockAlign <= 0) return 0.0;
+
+        var usableBytes = bytesRecorded - (bytesRecorded % blockAlign);
+        if (usableBytes <= 0) return 0.0;
+
+        var encoding = waveFormat.Encoding;
+
+        // Handle extensible formats (common for WASAPI shared mode)
+        if (encoding == WaveFormatEncoding.Extensible && waveFormat is WaveFormatExtensible extensible)
+        {
+            if (extensible.SubFormat == SubtypeIeeeFloat)
+            {
+                encoding = WaveFormatEncoding.IeeeFloat;
+            }
+            else if (extensible.SubFormat == SubtypePcm)
+            {
+                encoding = WaveFormatEncoding.Pcm;
+            }
+        }
+
+        var channels = Math.Max(1, waveFormat.Channels);
+        var bits = waveFormat.BitsPerSample;
+
+        double peak = 0.0;
+
+        if (encoding == WaveFormatEncoding.IeeeFloat && bits == 32)
+        {
+            var span = buffer.AsSpan(0, usableBytes);
+            var floats = MemoryMarshal.Cast<byte, float>(span);
+            for (var i = 0; i < floats.Length; i++)
+            {
+                var v = Math.Abs(floats[i]);
+                if (v > peak) peak = v;
+            }
+            return Math.Min(1.0, peak);
+        }
+
+        if (encoding == WaveFormatEncoding.Pcm && bits == 16)
+        {
+            var span = buffer.AsSpan(0, usableBytes);
+            for (var i = 0; i < span.Length; i += 2)
+            {
+                var sample = (short)(span[i] | (span[i + 1] << 8));
+                var v = Math.Abs(sample / 32768.0);
+                if (v > peak) peak = v;
+            }
+            return Math.Min(1.0, peak);
+        }
+
+        if (encoding == WaveFormatEncoding.Pcm && bits == 24)
+        {
+            var span = buffer.AsSpan(0, usableBytes);
+            for (var i = 0; i < span.Length; i += 3)
+            {
+                // 24-bit little endian signed
+                var sample = span[i] | (span[i + 1] << 8) | (span[i + 2] << 16);
+                if ((sample & 0x800000) != 0)
+                {
+                    sample |= unchecked((int)0xFF000000);
+                }
+                var v = Math.Abs(sample / 8388608.0);
+                if (v > peak) peak = v;
+            }
+            return Math.Min(1.0, peak);
+        }
+
+        if (encoding == WaveFormatEncoding.Pcm && bits == 32)
+        {
+            var span = buffer.AsSpan(0, usableBytes);
+            for (var i = 0; i < span.Length; i += 4)
+            {
+                var sample = span[i] | (span[i + 1] << 8) | (span[i + 2] << 16) | (span[i + 3] << 24);
+                var v = Math.Abs(sample / 2147483648.0);
+                if (v > peak) peak = v;
+            }
+            return Math.Min(1.0, peak);
+        }
+
+        // Fallback: treat as silence if we can't decode
+        _ = channels;
+        return 0.0;
+    }
+
+    private void UpdateMicrophoneVolumeNotificationSubscriptions()
+    {
+        List<MMDevice> devices;
+        try
+        {
+            devices = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList();
+        }
+        catch
+        {
             return;
         }
 
-        var activeIds = devices.Keys.ToHashSet();
+        var activeIds = new HashSet<string>(devices.Select(d => d.ID));
 
         lock (_volumeNotificationLock)
         {
@@ -683,62 +1126,57 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
             {
                 if (_volumeNotificationSubscriptions.TryGetValue(id, out var sub))
                 {
-                    try { sub.EndpointVolume.OnVolumeNotification -= sub.Handler; }
-                    catch (Exception ex)
+                    try
                     {
-                        System.Diagnostics.Debug.WriteLine($"Unable to detach volume notification: {ex}");
+                        sub.EndpointVolume.OnVolumeNotification -= sub.Handler;
                     }
-                    DisposeVolumeEndpoint(sub.Device);
+                    catch { }
                 }
 
                 _volumeNotificationSubscriptions.Remove(id);
             }
 
             // Add subscriptions for new active devices
-            foreach (var pair in devices)
+            foreach (var device in devices)
             {
-                var device = pair.Value;
-                var retained = false;
+                if (_volumeNotificationSubscriptions.ContainsKey(device.ID))
+                {
+                    continue;
+                }
+
+                var endpointVolume = device.AudioEndpointVolume;
+                if (endpointVolume == null)
+                {
+                    continue;
+                }
+
+                // Capture device ID as a string to avoid COM object lifetime issues in the callback
+                string deviceId = device.ID;
+                AudioEndpointVolumeNotificationDelegate handler = (data) => OnMicrophoneVolumeNotification(deviceId, data);
                 try
                 {
-                    var deviceId = pair.Key;
-                    if (_disposed || _volumeNotificationSubscriptions.ContainsKey(deviceId)) continue;
-
-                    var endpointVolume = device.AudioEndpointVolume;
-                    AudioEndpointVolumeNotificationDelegate handler = (data) => OnMicrophoneVolumeNotification(deviceId, data);
                     endpointVolume.OnVolumeNotification += handler;
-                    _volumeNotificationSubscriptions[deviceId] = new VolumeNotificationSubscription(device, endpointVolume, handler);
-                    retained = true;
+                    _volumeNotificationSubscriptions[device.ID] = new VolumeNotificationSubscription(endpointVolume, handler);
                 }
-                catch (Exception ex)
+                catch
                 {
-                    System.Diagnostics.Debug.WriteLine($"Volume notification subscription failed: {ex}");
-                }
-                finally
-                {
-                    if (!retained) DisposeVolumeEndpoint(device);
+                    // Ignore - device could disappear or access denied
                 }
             }
         }
     }
 
-    private static void DisposeVolumeEndpoint(MMDevice endpoint)
-    {
-        try { endpoint.Dispose(); }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"Unable to release volume notification endpoint: {ex}");
-        }
-    }
-
     private void OnMicrophoneVolumeNotification(string deviceId, AudioVolumeNotificationData data)
     {
-        if (_disposed) return;
         MicrophoneVolumeChanged?.Invoke(
             this,
             new MicrophoneVolumeChangedEventArgs(deviceId, data.MasterVolume, data.Muted));
 
-        var defaultId = Volatile.Read(ref _currentDefaultCaptureDeviceId);
+        string? defaultId;
+        lock (_volumeNotificationLock)
+        {
+            defaultId = _currentDefaultCaptureDeviceId;
+        }
 
         if (defaultId != null && deviceId == defaultId)
         {
@@ -750,47 +1188,57 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
 
     public void Dispose()
     {
-        lock (_meterLock)
+        lock (_capturesLock)
         {
             if (_disposed) return;
             _disposed = true;
         }
-        var errors = new List<Exception>();
-        void Clean(Action action)
+        try
         {
-            try { action(); }
-            catch (Exception ex) { errors.Add(ex); }
+            _externalStatePollTimer?.Dispose();
+        }
+        catch { }
+        _externalStatePollTimer = null;
+
+        try
+        {
+            _deviceChangeDebounceTimer?.Dispose();
+        }
+        catch { }
+        _deviceChangeDebounceTimer = null;
+
+        _captureUpdateSemaphore.Wait();
+        try
+        {
+            StopAllCaptures();
+        }
+        finally
+        {
+            _captureUpdateSemaphore.Release();
         }
 
-        lock (_meterSafetyLock)
+        lock (_volumeNotificationLock)
         {
-            if (_meterSafetyMonitor != null) Clean(_meterSafetyMonitor.Dispose);
-            _meterSafetyMonitor = null;
-        }
-        Clean(_meterMonitor.Dispose);
-        lock (_debounceTimerLock)
-        {
-            if (_deviceChangeDebounceTimer != null) Clean(_deviceChangeDebounceTimer.Dispose);
-            _deviceChangeDebounceTimer = null;
-        }
-        Clean(_notificationClient.Dispose);
-        lock (_deviceWorkLock)
-        {
-            lock (_volumeNotificationLock)
+            foreach (var subscription in _volumeNotificationSubscriptions.Values)
             {
-                foreach (var subscription in _volumeNotificationSubscriptions.Values)
+                try
                 {
-                    Clean(() => subscription.EndpointVolume.OnVolumeNotification -= subscription.Handler);
-                    Clean(subscription.Device.Dispose);
+                    subscription.EndpointVolume.OnVolumeNotification -= subscription.Handler;
                 }
-
-                _volumeNotificationSubscriptions.Clear();
-                Volatile.Write(ref _currentDefaultCaptureDeviceId, null);
+                catch { }
             }
-            Clean(_enumerator.Dispose);
+
+            _volumeNotificationSubscriptions.Clear();
+            _currentDefaultCaptureDeviceId = null;
         }
 
-        if (errors.Count != 0) throw new AggregateException("Audio device cleanup failed.", errors);
+        try
+        {
+            _notificationClient.Dispose();
+        }
+        catch { }
+
+        _enumerator?.Dispose();
     }
 
     public sealed class DefaultMicrophoneVolumeChangedEventArgs : EventArgs
@@ -843,16 +1291,26 @@ public class AudioDeviceService : IDisposable, IAudioDeviceService
         public double InputLevelDbFs { get; }
     }
 
+    public sealed class MicrophoneFormatChangedEventArgs : EventArgs
+    {
+        public MicrophoneFormatChangedEventArgs(string deviceId, string formatTag)
+        {
+            DeviceId = deviceId;
+            FormatTag = formatTag;
+        }
+
+        public string DeviceId { get; }
+        public string FormatTag { get; }
+    }
+
     private sealed class VolumeNotificationSubscription
     {
-        public VolumeNotificationSubscription(MMDevice device, AudioEndpointVolume endpointVolume, AudioEndpointVolumeNotificationDelegate handler)
+        public VolumeNotificationSubscription(AudioEndpointVolume endpointVolume, AudioEndpointVolumeNotificationDelegate handler)
         {
-            Device = device;
             EndpointVolume = endpointVolume;
             Handler = handler;
         }
 
-        public MMDevice Device { get; }
         public AudioEndpointVolume EndpointVolume { get; }
         public AudioEndpointVolumeNotificationDelegate Handler { get; }
     }

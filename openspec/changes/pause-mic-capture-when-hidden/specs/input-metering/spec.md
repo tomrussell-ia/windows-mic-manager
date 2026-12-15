@@ -1,26 +1,20 @@
 ## ADDED Requirements
 
-### Requirement: Focus-Scoped Automatic Capture
+### Requirement: Microphone Capture Suspended When Not Visible
 
-The system SHALL automatically open capture streams for available active input
-devices, including idle microphones, only while a metering window is focused
-and the session and display are safe. Captured audio SHALL NOT be saved or played.
+The system SHALL stop all live microphone capture (the WASAPI streams that feed input level meters) when no metering UI is visible, and SHALL resume capture when a metering UI becomes visible again.
 
-#### Scenario: Focused window
-- **WHEN** a metering window is focused and the session is safe
-- **THEN** all available active microphone meters MUST update from capture streams
-
-#### Scenario: Focus or safety lost
-- **WHEN** the metering window loses focus, minimizes, or closes, the session locks,
-  the display turns off, the computer suspends, or the application exits
-- **THEN** capture streams MUST stop and be disposed
-- **AND** they MUST resume only when a metering window is focused and the session is safe
-
-#### Scenario: Input removal or capture failure
-- **WHEN** an input is removed or its capture fails
-- **THEN** its stream MUST be disposed
-- **AND** a capture failure MUST be reported to the user
-
-#### Scenario: Idle tray
-- **WHEN** no metering window is focused
+#### Scenario: No capture at idle startup
+- **WHEN** the application starts and no flyout or docked window is open
 - **THEN** no microphone capture stream MUST be active
+- **AND** the Windows microphone-in-use indicator MUST NOT be shown for the application
+
+#### Scenario: Capture starts when flyout opens
+- **WHEN** the user opens the flyout from the tray icon
+- **THEN** microphone capture MUST start for all active devices
+- **AND** input level meters MUST begin updating
+
+#### Scenario: Capture stops when flyout closes
+- **WHEN** the flyout closes or loses focus
+- **THEN** microphone capture MUST stop for all devices
+- **AND** the Windows microphone-in-use indicator MUST clear

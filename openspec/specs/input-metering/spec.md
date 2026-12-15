@@ -7,12 +7,8 @@ TBD - created by archiving change document-base-specifications. Update Purpose a
 
 The system SHALL display real-time input level meters for each microphone.
 
-While a metering window is focused and the session is safe, meters SHALL use
-capture streams to display all active microphones, including idle devices.
-Captured audio SHALL NOT be saved or played.
-
 #### Scenario: Meter per device
-- **WHEN** viewing any microphone in a focused metering window
+- **WHEN** viewing any microphone in flyout
 - **THEN** real-time input level meter MUST be displayed
 - **AND** meter MUST show horizontal bar indicating current level
 - **AND** meter MUST update at least 20 times per second (20Hz minimum)
@@ -26,14 +22,6 @@ Captured audio SHALL NOT be saved or played.
 - **WHEN** application uses non-default microphone
 - **THEN** user MUST see activity on that specific device's meter
 - **AND** this allows troubleshooting audio routing
-
-#### Scenario: Metering while focused
-- **WHEN** a metering window is focused and the session is safe
-- **THEN** the system MUST capture and display peaks for each available active microphone
-
-#### Scenario: No eligible metering window
-- **WHEN** the metering window loses focus, closes, or minimizes, or the session locks, display turns off, or computer suspends
-- **THEN** capture streams MUST stop and be disposed
 
 ### Requirement: Peak Hold Indicator
 
