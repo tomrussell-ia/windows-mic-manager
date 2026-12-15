@@ -114,6 +114,40 @@ public class MicrophoneListViewModelTests
     }
 
     [Fact]
+    public void ClosingAnEnabledWindowReleasesItsCaptureDemandOnce()
+    {
+        var service = new FakeAudioDeviceService();
+        var viewModel = new MicrophoneListViewModel(service);
+        viewModel.SetMeteringEnabled(true);
+
+        viewModel.Dispose();
+        viewModel.Dispose();
+        viewModel.SetMeteringEnabled(true);
+
+        Assert.Equal(1, service.MeteringAcquireCount);
+        Assert.Equal(1, service.MeteringReleaseCount);
+        Assert.Equal(0, service.MeteringRefCount);
+    }
+
+    [Fact]
+    public void ClosingOneWindowAndMinimizingAnotherReleasesAllCaptureDemand()
+    {
+        var service = new FakeAudioDeviceService();
+        using var first = new MicrophoneListViewModel(service);
+        using var second = new MicrophoneListViewModel(service);
+        first.SetMeteringEnabled(true);
+        second.SetMeteringEnabled(true);
+
+        first.Dispose();
+        Assert.Equal(1, service.MeteringRefCount);
+        second.SetMeteringEnabled(false);
+        Assert.Equal(0, service.MeteringRefCount);
+
+        second.SetMeteringEnabled(true);
+        Assert.Equal(1, service.MeteringRefCount);
+    }
+
+    [Fact]
     public void PerDeviceVolumeEventsUpdateNonDefaultEntries()
     {
         var fakeService = new FakeAudioDeviceService();

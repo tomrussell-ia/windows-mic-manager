@@ -21,7 +21,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
     private double _peakMicDbFs = -96.0;
 
     private bool _meteringEnabled;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     private readonly EventHandler _devicesChangedHandler;
     private readonly EventHandler _defaultDeviceChangedHandler;
@@ -96,9 +96,13 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
 
     private void InvokeOnUiThread(Action action)
     {
+        if (_disposed) return;
         if (_dispatcherQueue != null)
         {
-            _dispatcherQueue.TryEnqueue(() => action());
+            _dispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_disposed) action();
+            });
             return;
         }
 
@@ -403,13 +407,30 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        try { SetMeteringEnabled(false); } catch { }
-
-        try { _audioService.DevicesChanged -= _devicesChangedHandler; } catch { }
-        try { _audioService.DefaultDeviceChanged -= _defaultDeviceChangedHandler; } catch { }
-        try { _audioService.DefaultMicrophoneVolumeChanged -= _defaultVolumeChangedHandler; } catch { }
-        try { _audioService.MicrophoneVolumeChanged -= _microphoneVolumeChangedHandler; } catch { }
-        try { _audioService.MicrophoneInputLevelChanged -= _microphoneInputLevelChangedHandler; } catch { }
-        try { _audioService.MicrophoneFormatChanged -= _formatChangedHandler; } catch { }
+        try
+        {
+            try
+            {
+                _peakHoldTimer?.Stop();
+                _errorDismissTimer?.Stop();
+            }
+            finally
+            {
+                if (_meteringEnabled)
+                {
+                    _meteringEnabled = false;
+                    _audioService.ReleaseMetering();
+                }
+            }
+        }
+        finally
+        {
+            _audioService.DevicesChanged -= _devicesChangedHandler;
+            _audioService.DefaultDeviceChanged -= _defaultDeviceChangedHandler;
+            _audioService.DefaultMicrophoneVolumeChanged -= _defaultVolumeChangedHandler;
+            _audioService.MicrophoneVolumeChanged -= _microphoneVolumeChangedHandler;
+            _audioService.MicrophoneInputLevelChanged -= _microphoneInputLevelChangedHandler;
+            _audioService.MicrophoneFormatChanged -= _formatChangedHandler;
+        }
     }
 }
