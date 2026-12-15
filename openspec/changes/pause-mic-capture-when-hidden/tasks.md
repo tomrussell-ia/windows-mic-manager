@@ -1,17 +1,4 @@
-## 1. Service capture gating
-- [x] 1.1 Add `AcquireMetering()` / `ReleaseMetering()` to `IAudioDeviceService`
-- [x] 1.2 Implement reference-counted capture start/stop in `AudioDeviceService`, extracting a shared `StopAllCaptures()` helper used by `ReleaseMetering()` and `Dispose()`
-- [x] 1.3 Remove the unconditional capture start from the `AudioDeviceService` constructor
-- [x] 1.4 Gate capture creation in `UpdateAllMicrophoneMeterSubscriptionsAsync()` on the metering ref count so the poll/format-change auto-heal paths cannot resurrect capture while metering is off
-
-## 2. View model wiring
-- [x] 2.1 Call `AcquireMetering()`/`ReleaseMetering()` from `MicrophoneListViewModel.SetMeteringEnabled(bool)`
-- [x] 2.2 Verify `Dispose()` releases metering correctly when disposed while enabled
-
-## 3. Docked window minimize/restore
-- [x] 3.1 Keep a reference to the docked `OverlappedPresenter` and observe minimize/restore transitions
-- [x] 3.2 Call `SetMeteringEnabled(false)` on minimize and `SetMeteringEnabled(true)` on restore
-- [x] 3.3 Unsubscribe cleanly on window close
-
-## 4. Tests
-- [x] 4.1 Add/update `MicrophoneListViewModelTests` to assert `SetMeteringEnabled` acquires/releases metering exactly once per transition
+## 1. Focus-scoped automatic metering
+- [x] 1.1 Replace explicit testing with automatic capture of all available active inputs while a metering window is focused and the session is safe.
+- [x] 1.2 Stop and resume capture safely across focus, device and system lifecycle transitions; surface capture failures.
+- [x] 1.3 Update documentation and specifications, add lifecycle tests, validate and publish the folder build.

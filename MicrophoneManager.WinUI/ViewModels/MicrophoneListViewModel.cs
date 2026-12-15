@@ -11,24 +11,25 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
 {
     private readonly IAudioDeviceService _audioService;
     private readonly DispatcherQueue? _dispatcherQueue;
+    private readonly Guid _meteringOwner = Guid.NewGuid();
     private bool _suppressVolumeWrite;
     private bool _suppressInputMeterReset;
 
-    private DispatcherQueueTimer? _peakHoldTimer;
     private DateTime _peakHoldUntilUtc;
     private DateTime _lastPeakTickUtc;
 
     private double _peakMicDbFs = -96.0;
 
     private bool _meteringEnabled;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int _meteringGeneration;
 
     private readonly EventHandler _devicesChangedHandler;
     private readonly EventHandler _defaultDeviceChangedHandler;
     private readonly EventHandler<AudioDeviceService.DefaultMicrophoneVolumeChangedEventArgs> _defaultVolumeChangedHandler;
     private readonly EventHandler<AudioDeviceService.MicrophoneVolumeChangedEventArgs> _microphoneVolumeChangedHandler;
     private readonly EventHandler<AudioDeviceService.MicrophoneInputLevelChangedEventArgs> _microphoneInputLevelChangedHandler;
-    private readonly EventHandler<AudioDeviceService.MicrophoneFormatChangedEventArgs> _formatChangedHandler;
+    private readonly EventHandler<MeteringErrorEventArgs> _meteringErrorHandler;
 
     private const int PeakHoldMilliseconds = 5000;
     private const double PeakDecayDbPerSecond = 20.0;
@@ -67,6 +68,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
 
     public void ShowError(string message)
     {
+        if (_disposed) return;
         ErrorMessage = message;
         OnPropertyChanged(nameof(HasError));
 
@@ -79,6 +81,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
             _errorDismissTimer.IsRepeating = false;
             _errorDismissTimer.Tick += (s, e) =>
             {
+                if (_disposed) return;
                 ErrorMessage = null;
                 OnPropertyChanged(nameof(HasError));
                 _errorDismissTimer?.Stop();
@@ -96,9 +99,13 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
 
     private void InvokeOnUiThread(Action action)
     {
+        if (_disposed) return;
         if (_dispatcherQueue != null)
         {
-            _dispatcherQueue.TryEnqueue(() => action());
+            _dispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_disposed) action();
+            });
             return;
         }
 
@@ -120,7 +127,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
             InvokeOnUiThread(() =>
             {
                 // Only reflect live updates for the current default microphone.
-                var defaultId = _audioService.GetDefaultDeviceId(NAudio.CoreAudioApi.Role.Console);
+                var defaultId = SelectedMicrophone?.Id;
                 if (defaultId == null || e.DeviceId != defaultId) return;
 
                 _suppressVolumeWrite = true;
@@ -164,8 +171,11 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
             });
 
         _microphoneInputLevelChangedHandler = (s, e) =>
+        {
+            var generation = Volatile.Read(ref _meteringGeneration);
             InvokeOnUiThread(() =>
             {
+                if (!_meteringEnabled || generation != Volatile.Read(ref _meteringGeneration)) return;
                 // Route to per-device VM
                 var vm = Microphones.FirstOrDefault(m => m.Id == e.DeviceId);
                 if (vm == null) return;
@@ -175,7 +185,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
                 vm.UpdateMeter(finalLevel);
 
                 // Also update list-level meters if this is the default
-                var defaultId = _audioService.GetDefaultDeviceId(NAudio.CoreAudioApi.Role.Console);
+                var defaultId = SelectedMicrophone?.Id;
                 if (defaultId != null && e.DeviceId == defaultId)
                 {
                     if (IsMuted)
@@ -195,6 +205,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
                         CurrentMicInputLevelPercent = e.InputLevelPercent;
                         CurrentMicInputLevelDbFs = e.InputLevelDbFs;
                         UpdatePeakHold(e.InputLevelPercent, e.InputLevelDbFs);
+                        TickPeakHold();
                     }
                     finally
                     {
@@ -202,16 +213,9 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
                     }
                 }
             });
+        };
 
-        _formatChangedHandler = (s, e) =>
-            InvokeOnUiThread(() =>
-            {
-                var vm = Microphones.FirstOrDefault(m => m.Id == e.DeviceId);
-                if (vm != null)
-                {
-                    vm.FormatTag = e.FormatTag;
-                }
-            });
+        _meteringErrorHandler = (s, e) => InvokeOnUiThread(() => ShowError($"Unable to monitor microphone: {e.Error}"));
 
         // Subscribe to changes
         _audioService.DevicesChanged += _devicesChangedHandler;
@@ -219,7 +223,7 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
         _audioService.DefaultMicrophoneVolumeChanged += _defaultVolumeChangedHandler;
         _audioService.MicrophoneVolumeChanged += _microphoneVolumeChangedHandler;
         _audioService.MicrophoneInputLevelChanged += _microphoneInputLevelChangedHandler;
-        _audioService.MicrophoneFormatChanged += _formatChangedHandler;
+        _audioService.MeteringError += _meteringErrorHandler;
 
         // Initial load
         RefreshDevices();
@@ -229,43 +233,23 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
         SetMeteringEnabled(false);
     }
 
-    public void SetMeteringEnabled(bool enabled)
+    public void SetMeteringEnabled(bool enabled, Func<bool>? isForeground = null)
     {
         if (_disposed) return;
         if (_meteringEnabled == enabled) return;
+        Interlocked.Increment(ref _meteringGeneration);
 
-        _meteringEnabled = enabled;
-
-        // Actually start/stop microphone capture — this is what acquires/releases the mic.
-        // Independent of the UI dispatcher so it still works in headless/test contexts.
+        // Metering demand is shared by focused windows.
         if (enabled)
         {
-            _audioService.AcquireMetering();
+            RefreshDevices();
+            _audioService.AcquireMetering(_meteringOwner, isForeground ?? (() => true));
+            _meteringEnabled = true;
         }
         else
         {
-            _audioService.ReleaseMetering();
-        }
-
-        if (_dispatcherQueue == null)
-        {
-            return;
-        }
-
-        if (enabled)
-        {
-            // Only keep peak hold timer for UI decay animation
-            if (_peakHoldTimer == null)
-            {
-                _peakHoldTimer = _dispatcherQueue.CreateTimer();
-                _peakHoldTimer.Interval = TimeSpan.FromMilliseconds(33);
-                _peakHoldTimer.Tick += (s, e) => TickPeakHold();
-            }
-            _peakHoldTimer.Start();
-        }
-        else
-        {
-            try { _peakHoldTimer?.Stop(); } catch { }
+            _meteringEnabled = false;
+            _audioService.ReleaseMetering(_meteringOwner);
         }
     }
 
@@ -402,14 +386,28 @@ public partial class MicrophoneListViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Interlocked.Increment(ref _meteringGeneration);
 
-        try { SetMeteringEnabled(false); } catch { }
-
-        try { _audioService.DevicesChanged -= _devicesChangedHandler; } catch { }
-        try { _audioService.DefaultDeviceChanged -= _defaultDeviceChangedHandler; } catch { }
-        try { _audioService.DefaultMicrophoneVolumeChanged -= _defaultVolumeChangedHandler; } catch { }
-        try { _audioService.MicrophoneVolumeChanged -= _microphoneVolumeChangedHandler; } catch { }
-        try { _audioService.MicrophoneInputLevelChanged -= _microphoneInputLevelChangedHandler; } catch { }
-        try { _audioService.MicrophoneFormatChanged -= _formatChangedHandler; } catch { }
+        try
+        {
+            try { _errorDismissTimer?.Stop(); }
+            finally
+            {
+                if (_meteringEnabled)
+                {
+                    _meteringEnabled = false;
+                    _audioService.ReleaseMetering(_meteringOwner);
+                }
+            }
+        }
+        finally
+        {
+            _audioService.DevicesChanged -= _devicesChangedHandler;
+            _audioService.DefaultDeviceChanged -= _defaultDeviceChangedHandler;
+            _audioService.DefaultMicrophoneVolumeChanged -= _defaultVolumeChangedHandler;
+            _audioService.MicrophoneVolumeChanged -= _microphoneVolumeChangedHandler;
+            _audioService.MicrophoneInputLevelChanged -= _microphoneInputLevelChangedHandler;
+            _audioService.MeteringError -= _meteringErrorHandler;
+        }
     }
 }

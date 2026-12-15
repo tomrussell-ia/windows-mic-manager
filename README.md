@@ -55,6 +55,14 @@ The output will be in `MicrophoneManager.WinUI\bin\Release\net10.0-windows10.0.1
 5. Use the "Mute/Unmute" button at the bottom to toggle mute
 6. **Right-click** the icon and select "Exit" to close the application
 
+While the flyout or docked window is focused, the meters automatically open
+capture streams for active microphones, including otherwise idle devices.
+Windows may show its microphone-in-use indicator. Capture stops on focus loss,
+minimize, close, lock, display-off, suspend, device removal, or exit, and
+resumes only when the window is focused and the session is safe. No audio is
+saved or played back. A device in exclusive use or denied microphone access
+may be unavailable for metering.
+
 ## Technical Details
 
 ### Architecture

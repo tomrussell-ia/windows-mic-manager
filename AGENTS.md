@@ -41,7 +41,7 @@ ERole.eCommunications  // VoIP apps (Teams, Zoom, Discord)
 - Device enumeration via NAudio's `MMDeviceEnumerator`
 - Real-time device change notifications via `IMMNotificationClient`
 - Per-device volume and mute control
-- **Real-time input level monitoring** via `WasapiCapture` loopback (critical for troubleshooting which mic is active)
+- **Real-time input level monitoring** via event-driven capture while a metering window is focused
 - Dual subscription pattern: volume changes + input level metering
 
 **Key Pattern**: Service maintains subscriptions to default device changes and raises events for ViewModels to handle on UI thread:
@@ -149,11 +149,12 @@ dotnet test MicrophoneManager.Tests/ -p:Platform=x64
 6. ViewModel receives event on UI thread → refreshes device list
 
 ### Real-Time Input Level Metering
-1. `AudioDeviceService` creates `WasapiCapture` on default microphone
-2. `DataAvailable` event fires ~10ms intervals with audio buffer
-3. Service calculates peak level in dBFS, raises `DefaultMicrophoneInputLevelChanged` event
-4. ViewModel receives on UI thread, updates `CurrentMicInputLevelPercent`
-5. XAML binds to property → animates level meter
+1. A focused metering window requests metering from `AudioDeviceService`.
+2. The service opens one event-driven capture per active microphone and samples accumulated peaks on one approximately 33 ms timer.
+3. The service raises `MicrophoneInputLevelChanged`; view models dispatch updates to the UI thread.
+4. Focus loss, minimize, lock, display-off, suspend, close, or exit stops capture; safe focused windows can resume.
+
+Captured audio is never saved or played.
 
 ## Debugging Workflows
 
@@ -175,10 +176,8 @@ foreach (var device in _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, Dev
 Get-ChildItem HKLM:\Software\Classes\CLSID | Where-Object {$_.Name -match "870AF99C"}
 ```
 
-**Trace WasapiCapture Issues**:
-- **No audio in meters**: Check `WaveFormat` - may need format conversion for 24-bit PCM or IEEE float
-- **Access denied**: Another app may have exclusive capture mode on device
-- **Meters lag**: Verify `DataAvailable` fires ~10ms intervals (check with `Debug.WriteLine`)
+**Meter Limitations**:
+- An exclusive-mode application or microphone access denial can prevent a capture stream from starting; errors are shown in the UI.
 
 **UI Thread Marshaling Failures**:
 ```csharp
@@ -198,13 +197,13 @@ else
 
 ## Known Limitations
 
-- **No per-device input metering yet**: Only default device shows real-time levels (P3 feature)
+- **Active metering**: Exclusive-mode use or microphone access denial can prevent capture.
 - **IPolicyConfig unsupported by Microsoft**: Works reliably but could break in future Windows updates
 - **Single-file publish size**: ~150MB due to self-contained .NET runtime + compression
 
 ## External Dependencies
 
-- **NAudio 2.2.1**: Audio device enumeration and WASAPI capture
+- **NAudio 3.3.0**: Audio device enumeration and event-driven metering capture
 - **H.NotifyIcon.WinUI 2.1.3**: System tray icon implementation
 - **CommunityToolkit.Mvvm 8.3.2**: MVVM source generators
 

@@ -150,7 +150,7 @@
                                           FontWeight="SemiBold"
                                           Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                           HorizontalAlignment="Center"
-                                          ToolTipService.ToolTip="Input level (dBFS)">
+                                          ToolTipService.ToolTip="Live microphone peak (dBFS) while this window is active.">
                                     <Run Text="{x:Bind local:BindingFunctions.DbText(InputLevelDbFs), Mode=OneWay}"/>
                                 </TextBlock>
 

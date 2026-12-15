@@ -10,7 +10,7 @@ public interface IAudioDeviceService : IDisposable
     event EventHandler<AudioDeviceService.DefaultMicrophoneVolumeChangedEventArgs>? DefaultMicrophoneVolumeChanged;
     event EventHandler<AudioDeviceService.MicrophoneVolumeChangedEventArgs>? MicrophoneVolumeChanged;
     event EventHandler<AudioDeviceService.MicrophoneInputLevelChangedEventArgs>? MicrophoneInputLevelChanged;
-    event EventHandler<AudioDeviceService.MicrophoneFormatChangedEventArgs>? MicrophoneFormatChanged;
+    event EventHandler<MeteringErrorEventArgs>? MeteringError;
 
     List<MicrophoneDevice> GetMicrophones();
     string? GetDefaultDeviceId(Role role);
@@ -25,16 +25,14 @@ public interface IAudioDeviceService : IDisposable
     bool IsDefaultMicrophoneMuted();
 
     /// <summary>
-    /// Signals that a metering UI is visible. Reference-counted: capture starts on the
-    /// first acquire and only stops once every acquire has a matching release.
+    /// Signals that a metering window is focused.
     /// </summary>
-    void AcquireMetering();
+    void AcquireMetering(Guid owner, Func<bool> isForeground);
 
     /// <summary>
-    /// Signals that a metering UI is no longer visible. Stops capture once the last
-    /// outstanding acquire is released.
+    /// Releases the metering window's demand.
     /// </summary>
-    void ReleaseMetering();
+    void ReleaseMetering(Guid owner);
 
     // Async methods to prevent UI thread blocking
     Task<List<MicrophoneDevice>> GetMicrophonesAsync(CancellationToken cancellationToken = default);
@@ -43,4 +41,9 @@ public interface IAudioDeviceService : IDisposable
     Task<bool> SetMicrophoneForRoleAsync(string deviceId, Role role, CancellationToken cancellationToken = default);
     Task<bool> ToggleMuteAsync(string deviceId, CancellationToken cancellationToken = default);
     Task<bool> ToggleDefaultMicrophoneMuteAsync(CancellationToken cancellationToken = default);
+}
+
+public sealed class MeteringErrorEventArgs(string error) : EventArgs
+{
+    public string Error { get; } = error;
 }
